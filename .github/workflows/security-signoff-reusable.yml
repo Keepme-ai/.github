@@ -1,0 +1,63 @@
+# DEV-7499: reusable security sign-off check.
+# A PR whose title or body contains [SECURITY] (or "DEV-#### [SECURITY]") must carry an
+# approving review from a member of @Keepme-ai/security-reviewers before this check passes.
+#
+# Resolving org team membership needs a token with read:org. Set an org/repo secret
+# SECURITY_SIGNOFF_TOKEN (fine-grained PAT, "Members: read", or a GitHub App token).
+# Until that secret exists the job logs a notice and passes (no-op), so it never blocks
+# unrelated PRs; once the secret is set it enforces.
+name: security-signoff-reusable
+
+on:
+  workflow_call:
+    inputs:
+      team:
+        description: Org team slug whose approval satisfies the gate
+        type: string
+        default: security-reviewers
+    secrets:
+      signoff_token:
+        required: false
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify security sign-off
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ORG_TOKEN: ${{ secrets.signoff_token }}
+          TEAM: ${{ inputs.team }}
+          TITLE: ${{ github.event.pull_request.title }}
+          BODY: ${{ github.event.pull_request.body }}
+          ORG: ${{ github.repository_owner }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          # Is this a security PR?
+          if ! printf '%s\n%s' "$TITLE" "$BODY" | grep -qiE '\[security\]'; then
+            echo "No [SECURITY] marker in title/body — check not applicable."; exit 0
+          fi
+          echo "::notice::[SECURITY] PR detected — a @$ORG/$TEAM approval is required."
+          if [ -z "${ORG_TOKEN:-}" ]; then
+            echo "::notice::SECURITY_SIGNOFF_TOKEN not set; cannot resolve team membership. Passing (no-op). Add the secret to enforce."
+            exit 0
+          fi
+          # Team members (requires read:org).
+          GH_TOKEN="$ORG_TOKEN" gh api --paginate "/orgs/$ORG/teams/$TEAM/members" --jq '.[].login' | sort -u > members.txt
+          echo "Security reviewers: $(tr '\n' ' ' < members.txt)"
+          # Approving reviewers on this PR.
+          gh api --paginate "/repos/$REPO/pulls/$PR/reviews" \
+            --jq '.[] | select(.state=="APPROVED") | .user.login' | sort -u > approvers.txt || true
+          echo "Approvers: $(tr '\n' ' ' < approvers.txt)"
+          if comm -12 members.txt approvers.txt | grep -q .; then
+            echo "✅ Security sign-off present from: $(comm -12 members.txt approvers.txt | tr '\n' ' ')"
+            exit 0
+          fi
+          echo "::error::This [SECURITY] PR has no approving review from @$ORG/$TEAM. Request review and get sign-off before merge."
+          exit 1
